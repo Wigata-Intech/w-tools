@@ -228,7 +228,8 @@ func Idempotency(cfg IdempotencyConfig) httpx.Middleware {
 
 			fp := fingerprint(r.Method, r.URL.RequestURI(), body)
 
-			claim, _ := json.Marshal(record{Fingerprint: fp, InFlight: true})
+			// Marshal cannot fail here: a record's fields are bytes, a bool, an int and a header map.
+			claim, _ := json.Marshal(record{Fingerprint: fp, InFlight: true}) //nolint:errchkjson // see above; a handled branch would be untestable dead code
 			claimed, err := cfg.Store.SetNX(r.Context(), storeKey, claim, ttl)
 			if err != nil {
 				errorWriter(w, r, http.StatusServiceUnavailable, "idempotency store unavailable")
@@ -265,7 +266,7 @@ func Idempotency(cfg IdempotencyConfig) httpx.Middleware {
 				return
 			}
 
-			stored, _ := json.Marshal(record{
+			stored, _ := json.Marshal(record{ //nolint:errchkjson // as the claim: Marshal cannot fail; a handled branch would be untestable dead code
 				Fingerprint: fp,
 				Status:      status,
 				Header:      storableHeader(w.Header(), before),
