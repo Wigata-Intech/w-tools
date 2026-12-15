@@ -33,7 +33,7 @@ type migration struct {
 // filenames parse, names pair, versions are unique, and both scripts
 // parse — a migration set with a stray or malformed file aborts at New,
 // never at apply time.
-func loadMigrations(fsys fs.FS, backslashEscapes bool) ([]migration, error) {
+func loadMigrations(fsys fs.FS, backslashEscapes, dollarQuotes bool) ([]migration, error) {
 	entries, err := fs.ReadDir(fsys, ".")
 	if err != nil {
 		return nil, fmt.Errorf("migrationx: %w", err)
@@ -71,7 +71,7 @@ func loadMigrations(fsys fs.FS, backslashEscapes bool) ([]migration, error) {
 		if err != nil {
 			return nil, fmt.Errorf("migrationx: %w", err)
 		}
-		parsed, err := parseScript(string(data), backslashEscapes)
+		parsed, err := parseScript(string(data), backslashEscapes, dollarQuotes)
 		if err != nil {
 			return nil, fmt.Errorf("migrationx: %s: %w", filename, err)
 		}

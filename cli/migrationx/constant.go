@@ -11,6 +11,7 @@ type Dialect int
 const (
 	DialectSQLite Dialect = iota + 1
 	DialectMySQL
+	DialectPostgres
 )
 
 const (

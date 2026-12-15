@@ -17,32 +17,38 @@ func FuzzParseScript(f *testing.F) {
 	seeds := []struct {
 		src       string
 		backslash bool
+		dollar    bool
 	}{
-		{"", false},
-		{"CREATE TABLE t (id INTEGER);", false},
-		{"-- migrationx:no-transaction\nSELECT 1;", false},
-		{"-- migrationx:statement begin\nSELECT 1;\nSELECT 2;\n-- migrationx:statement end\n", false},
-		{"-- migrationx:statement begin\n", false},
-		{"-- migrationx:statement end\n", false},
-		{"-- migrationx:bogus\n", false},
-		{"SELECT 'a; b';", false},
-		{`SELECT "a; b";`, false},
-		{"SELECT `a; b`;", false},
-		{"SELECT 'it''s';", false},
-		{`SELECT 'a\'b; c';`, true},
-		{`SELECT 'a\'b; c\'';`, false},
-		{"-- comment; here\nSELECT 1;", false},
-		{"SELECT 1; -- done; really\n", false},
-		{"/* multi\nline; */ SELECT 1;", false},
-		{"SELECT 'open", false},
-		{"/* open", false},
-		{"SELECT 1;\r\nSELECT 2;\r\n", true},
+		{"", false, false},
+		{"CREATE TABLE t (id INTEGER);", false, false},
+		{"-- migrationx:no-transaction\nSELECT 1;", false, false},
+		{"-- migrationx:statement begin\nSELECT 1;\nSELECT 2;\n-- migrationx:statement end\n", false, false},
+		{"-- migrationx:statement begin\n", false, false},
+		{"-- migrationx:statement end\n", false, false},
+		{"-- migrationx:bogus\n", false, false},
+		{"SELECT 'a; b';", false, false},
+		{`SELECT "a; b";`, false, false},
+		{"SELECT `a; b`;", false, false},
+		{"SELECT 'it''s';", false, false},
+		{`SELECT 'a\'b; c';`, true, false},
+		{`SELECT 'a\'b; c\'';`, false, false},
+		{"-- comment; here\nSELECT 1;", false, false},
+		{"SELECT 1; -- done; really\n", false, false},
+		{"/* multi\nline; */ SELECT 1;", false, false},
+		{"SELECT 'open", false, false},
+		{"/* open", false, false},
+		{"SELECT 1;\r\nSELECT 2;\r\n", true, false},
+		{"DO $$ BEGIN RETURN; END $$;\nSELECT 2;", false, true},
+		{"DO $body$ x; $$y;$$ $body$;", false, true},
+		{"SELECT $1; SELECT a$b$c;", false, true},
+		{"DO $$ open", false, true},
+		{"SELECT $$; SELECT 2;", false, false},
 	}
 	for _, seed := range seeds {
-		f.Add(seed.src, seed.backslash)
+		f.Add(seed.src, seed.backslash, seed.dollar)
 	}
-	f.Fuzz(func(t *testing.T, src string, backslash bool) {
-		statements, _, err := migrationx.ParseScript(src, backslash)
+	f.Fuzz(func(t *testing.T, src string, backslash, dollar bool) {
+		statements, _, err := migrationx.ParseScript(src, backslash, dollar)
 		if err != nil {
 			return
 		}
@@ -52,7 +58,7 @@ func FuzzParseScript(f *testing.F) {
 			}
 		}
 		rejoined := strings.Join(statements, ";\n")
-		restatements, _, err := migrationx.ParseScript(rejoined, backslash)
+		restatements, _, err := migrationx.ParseScript(rejoined, backslash, dollar)
 		if err != nil {
 			return // an error is legal here — a statement may end in a line comment that swallows the join semicolon
 		}

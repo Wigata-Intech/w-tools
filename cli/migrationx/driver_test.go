@@ -22,7 +22,11 @@ type fakeState struct {
 	history       map[int64][4]string // version -> name, checksum, applied_at
 	executed      []string            // every statement, in order
 	failOn        map[string]error    // substring of statement -> injected error
-	lockBusy      bool                // GET_LOCK returns 0
+	lockBusy      bool                // GET_LOCK returns 0, pg_try_advisory_lock false
+	lockBusyFor   int                 // pg_try_advisory_lock answers false this many more times
+	notHeld       bool                // pg_advisory_unlock answers false
+	closes        int                 // driver connections closed
+	createKey     int64               // the key pg_advisory_xact_lock was last asked for
 	beginErr      error               // injected from BeginTx
 	rowsErr       error               // returned by history rows after the last row
 	badRow        bool                // history rows yield a wrongly typed version
@@ -33,9 +37,10 @@ type fakeState struct {
 	badDirtyRow   bool           // dirty-version rows yield a wrongly typed version
 	noDirtyColumn bool           // simulates a history table predating the dirty column, healed by New's ALTER TABLE
 
-	// serialize makes the fake locks real: BEGIN/GET_LOCK block on
-	// writerMu until COMMIT/ROLLBACK/RELEASE_LOCK. Set before any
-	// concurrent runner starts.
+	// serialize makes the fake locks real: BEGIN/GET_LOCK/
+	// pg_try_advisory_lock block on writerMu until COMMIT/ROLLBACK/
+	// RELEASE_LOCK/pg_advisory_unlock. Set before any concurrent runner
+	// starts.
 	serialize bool
 	writerMu  sync.Mutex
 }
@@ -113,8 +118,15 @@ func (d fakeDriver) Open(string) (driver.Conn, error) {
 type fakeConn struct{ state *fakeState }
 
 func (c *fakeConn) Prepare(string) (driver.Stmt, error) { return nil, errFakeUnsupported }
-func (c *fakeConn) Close() error                        { return nil }
 func (c *fakeConn) Begin() (driver.Tx, error)           { return nil, errFakeUnsupported }
+
+// Close counts the closes, so a discarded connection is observable.
+func (c *fakeConn) Close() error {
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+	c.state.closes++
+	return nil
+}
 
 var errFakeUnsupported = errors.New("fake driver: unsupported path")
 
@@ -186,6 +198,9 @@ func (c *fakeConn) ExecContext(ctx context.Context, query string, args []driver.
 			return nil, err
 		}
 	}
+	if strings.Contains(query, "pg_advisory_xact_lock") && len(args) == 1 {
+		s.createKey, _ = args[0].Value.(int64)
+	}
 
 	switch {
 	case strings.HasPrefix(query, "BEGIN"):
@@ -226,12 +241,15 @@ func (c *fakeConn) ExecContext(ctx context.Context, query string, args []driver.
 	return driver.RowsAffected(1), nil
 }
 
-// QueryContext serves the history read and GET_LOCK.
+// QueryContext serves the history read and the lock queries.
 func (c *fakeConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	s := c.state
+	if s.serialize && strings.Contains(query, "pg_advisory_unlock") {
+		defer s.writerMu.Unlock()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.log(query)
@@ -277,17 +295,24 @@ func (c *fakeConn) QueryContext(ctx context.Context, query string, args []driver
 		return rows, nil
 	}
 
-	if strings.Contains(query, "GET_LOCK") {
+	if strings.Contains(query, "GET_LOCK") || strings.Contains(query, "pg_try_advisory_lock") {
 		if s.serialize {
 			s.mu.Unlock()
 			s.writerMu.Lock()
 			s.mu.Lock()
 		}
-		got := int64(1)
-		if s.lockBusy {
-			got = 0
+		var got driver.Value = int64(1)
+		if strings.Contains(query, "pg_try_advisory_lock") {
+			got = !s.lockBusy && s.lockBusyFor == 0 // postgres answers a boolean
+			s.lockBusyFor = max(s.lockBusyFor-1, 0)
+		} else if s.lockBusy {
+			got = int64(0)
 		}
 		return &fakeRows{cols: []string{"got"}, rows: [][]driver.Value{{got}}}, nil
+	}
+
+	if strings.Contains(query, "pg_advisory_unlock") {
+		return &fakeRows{cols: []string{"released"}, rows: [][]driver.Value{{!s.notHeld}}}, nil
 	}
 
 	rows := &fakeRows{cols: []string{"version", "name", "checksum", "applied_at"}, err: s.rowsErr}

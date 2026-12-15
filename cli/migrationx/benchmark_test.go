@@ -28,7 +28,7 @@ func BenchmarkParseScript(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		if _, _, err := migrationx.ParseScript(src, false); err != nil {
+		if _, _, err := migrationx.ParseScript(src, false, false); err != nil {
 			b.Fatal(err)
 		}
 	}

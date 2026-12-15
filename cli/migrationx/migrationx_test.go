@@ -133,14 +133,16 @@ func mxAssertOrder(t *testing.T, s *fakeState, subs []string) {
 // mxInput is one engine scenario: the migration filesystem, the seeded
 // history, and the fault to inject before the call under test.
 type mxInput struct {
-	dialect  migrationx.Dialect
-	files    map[string]string
-	seed     func(s *fakeState)
-	allowOOO bool
-	failOn   map[string]error
-	lockBusy bool
-	closeDB  bool
-	target   int64 // UpTo / DownTo argument
+	dialect     migrationx.Dialect
+	files       map[string]string
+	seed        func(s *fakeState)
+	allowOOO    bool
+	failOn      map[string]error
+	lockBusy    bool
+	lockBusyFor int // pg_try_advisory_lock answers false this many times first
+	closeDB     bool
+	lockTimeout time.Duration
+	target      int64 // UpTo / DownTo argument
 }
 
 // mxExpected is one scenario's outcome: the exact error text ("" means
@@ -167,6 +169,7 @@ func mxRun(t *testing.T, input mxInput, call func(context.Context, *migrationx.M
 	m, err := migrationx.New(db, mxFS(input.files), migrationx.Config{
 		Dialect:         input.dialect,
 		AllowOutOfOrder: input.allowOOO,
+		LockTimeout:     input.lockTimeout,
 	})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
@@ -175,6 +178,7 @@ func mxRun(t *testing.T, input mxInput, call func(context.Context, *migrationx.M
 	state.mu.Lock()
 	maps.Copy(state.failOn, input.failOn)
 	state.lockBusy = input.lockBusy
+	state.lockBusyFor = input.lockBusyFor
 	state.mu.Unlock()
 	if input.closeDB {
 		_ = db.Close()
@@ -207,8 +211,10 @@ func TestNew(t *testing.T) {
 		seed    func(s *fakeState)
 	}
 	type expected struct {
-		err    string
-		counts map[string]int
+		err       string
+		counts    map[string]int
+		order     []string
+		createKey int64
 	}
 	tests := []struct {
 		name     string
@@ -241,6 +247,57 @@ func TestNew(t *testing.T) {
 					"ALTER TABLE migration_histories ADD COLUMN dirty": 0,
 				},
 			},
+		},
+		{
+			name:  "postgres history table created under a transaction-level advisory lock",
+			input: input{dialect: migrationx.DialectPostgres},
+			expected: expected{
+				counts: map[string]int{
+					"SELECT pg_advisory_xact_lock($1)":               1,
+					"CREATE TABLE IF NOT EXISTS migration_histories": 1,
+					"BIGINT PRIMARY KEY":                             1,
+					"applied_at TIMESTAMPTZ NOT NULL":                1,
+					"dirty      SMALLINT NOT NULL DEFAULT 0":         1,
+					"information_schema.columns":                     0,
+					"ALTER TABLE":                                    0,
+				},
+				order:     []string{"pg_advisory_xact_lock", "CREATE TABLE IF NOT EXISTS migration_histories"},
+				createKey: migrationx.LockKey("migration_histories create"),
+			},
+		},
+		{
+			name: "postgres history table transaction failure",
+			input: input{
+				dialect: migrationx.DialectPostgres,
+				seed: func(s *fakeState) {
+					s.mu.Lock()
+					s.beginErr = errMxBoom
+					s.mu.Unlock()
+				},
+			},
+			expected: expected{
+				err:    "migrationx: creating migration_histories: boom",
+				counts: map[string]int{"CREATE TABLE": 0},
+			},
+		},
+		{
+			name: "postgres history table lock failure",
+			input: input{
+				dialect: migrationx.DialectPostgres,
+				failOn:  map[string]error{"pg_advisory_xact_lock": errMxBoom},
+			},
+			expected: expected{
+				err:    "migrationx: creating migration_histories: boom",
+				counts: map[string]int{"CREATE TABLE": 0},
+			},
+		},
+		{
+			name: "postgres history table creation failure",
+			input: input{
+				dialect: migrationx.DialectPostgres,
+				failOn:  map[string]error{"CREATE TABLE": errMxBoom},
+			},
+			expected: expected{err: "migrationx: creating migration_histories: boom"},
 		},
 		{
 			name: "mysql upgrade path adds a missing dirty column",
@@ -293,7 +350,7 @@ func TestNew(t *testing.T) {
 		{
 			name:     "invalid dialect",
 			input:    input{},
-			expected: expected{err: "migrationx: Config.Dialect must be DialectSQLite or DialectMySQL: 0"},
+			expected: expected{err: "migrationx: Config.Dialect must be DialectSQLite, DialectMySQL or DialectPostgres: 0"},
 		},
 		{
 			name:     "invalid table name",
@@ -349,6 +406,12 @@ func TestNew(t *testing.T) {
 				t.Fatalf("New() error = %v, want %q", err, tt.expected.err)
 			}
 			mxAssertCounts(t, state, tt.expected.counts)
+			if tt.expected.createKey != 0 && state.createKey != tt.expected.createKey {
+				t.Errorf("history table lock key = %d, want %d", state.createKey, tt.expected.createKey)
+			}
+			if len(tt.expected.order) > 0 {
+				mxAssertOrder(t, state, tt.expected.order)
+			}
 		})
 	}
 }
@@ -409,6 +472,118 @@ func TestUp(t *testing.T) {
 					"INSERT INTO migration_histories": 2,
 				},
 				order: []string{"CREATE TABLE a1", "CREATE TABLE a2", "CREATE TABLE b1"},
+			},
+		},
+		{
+			name: "postgres applies in one transaction under an advisory lock",
+			input: mxInput{
+				dialect: migrationx.DialectPostgres,
+				files:   map[string]string{"100_a.up.sql": mxUpA, "200_b.up.sql": mxUpB},
+			},
+			expected: mxExpected{
+				applied: []int64{100, 200},
+				counts: map[string]int{
+					"pg_try_advisory_lock($1)":                             1,
+					"pg_advisory_unlock($1)":                               1,
+					"SELECT 1 FROM migration_histories WHERE version = $1": 2,
+					"VALUES ($1, $2, $3, $4)":                              2,
+					"?":                                                    0,
+				},
+				order: []string{
+					"pg_try_advisory_lock", "CREATE TABLE a1", "CREATE TABLE a2", "INSERT INTO migration_histories",
+					"CREATE TABLE b1", "INSERT INTO migration_histories", "pg_advisory_unlock",
+				},
+			},
+		},
+		{
+			name: "postgres failing statement rolls the migration back and releases the lock",
+			input: mxInput{
+				dialect: migrationx.DialectPostgres,
+				files:   map[string]string{"100_a.up.sql": mxUpA},
+				failOn:  map[string]error{"a2": errMxBoom},
+			},
+			expected: mxExpected{
+				err: "migrationx: applying 100_a: boom (statement: CREATE TABLE a2 (id INTEGER))",
+				counts: map[string]int{
+					"INSERT INTO migration_histories": 0,
+					"pg_advisory_unlock($1)":          1,
+				},
+			},
+		},
+		{
+			name: "postgres no-transaction marks dirty before running and clears after success",
+			input: mxInput{
+				dialect: migrationx.DialectPostgres,
+				files:   map[string]string{"100_nx.up.sql": mxUpNoTx},
+			},
+			expected: mxExpected{
+				applied: []int64{100},
+				counts: map[string]int{
+					"SELECT 1 FROM migration_histories WHERE version = $1": 1,
+					", dirty) VALUES ($1, $2, $3, $4, 1)":                  1,
+					"SET dirty = $1 WHERE version = $2":                    1,
+					"CREATE INDEX nx1":                                     1,
+					"?":                                                    0,
+				},
+				order: []string{"INSERT INTO migration_histories", "CREATE INDEX nx1", "UPDATE migration_histories"},
+			},
+		},
+		{
+			name: "postgres no-transaction failing statement leaves the version dirty",
+			input: mxInput{
+				dialect: migrationx.DialectPostgres,
+				files:   map[string]string{"100_nx.up.sql": mxUpNoTx},
+				failOn:  map[string]error{"nx1": errMxBoom},
+			},
+			expected: mxExpected{
+				err:     "migrationx: applying 100_nx: boom (statement: CREATE INDEX nx1 ON a1 (id))",
+				applied: []int64{100},
+				dirty:   []int64{100},
+				counts: map[string]int{
+					"SET dirty": 0,
+				},
+			},
+		},
+		{
+			name: "postgres dollar-quoted function body stays one statement",
+			input: mxInput{
+				dialect: migrationx.DialectPostgres,
+				files:   map[string]string{"100_fn.up.sql": "CREATE FUNCTION f() RETURNS int AS $$\nBEGIN\n\tRETURN 1;\nEND;\n$$ LANGUAGE plpgsql;\nSELECT 2;\n"},
+			},
+			expected: mxExpected{
+				applied: []int64{100},
+				counts:  map[string]int{"CREATE FUNCTION f()": 1, "RETURN 1;": 1, "SELECT 2": 1},
+			},
+		},
+		{
+			name: "postgres lock acquired on a retry",
+			input: mxInput{
+				dialect:     migrationx.DialectPostgres,
+				files:       map[string]string{"100_a.up.sql": mxUpA},
+				lockBusyFor: 2,
+			},
+			expected: mxExpected{
+				applied: []int64{100},
+				counts: map[string]int{
+					"pg_try_advisory_lock": 3,
+					"pg_advisory_unlock":   1,
+				},
+				order: []string{"pg_try_advisory_lock", "pg_try_advisory_lock", "pg_try_advisory_lock", "CREATE TABLE a1"},
+			},
+		},
+		{
+			name: "postgres lock busy",
+			input: mxInput{
+				dialect:     migrationx.DialectPostgres,
+				files:       map[string]string{"100_a.up.sql": mxUpA},
+				lockBusy:    true,
+				lockTimeout: time.Second,
+			},
+			expected: mxExpected{
+				err: "migrationx: could not acquire the migration lock",
+				counts: map[string]int{
+					"pg_advisory_unlock": 0,
+				},
 			},
 		},
 		{
@@ -585,6 +760,24 @@ func TestUp(t *testing.T) {
 				err:   "migrationx: dirty migration from a previous no-transaction run: 100, 200 (resolve manually before rerunning)",
 				dirty: []int64{100, 200},
 				counts: map[string]int{
+					"CREATE INDEX nx1": 0,
+				},
+			},
+		},
+		{
+			name: "postgres refuses when a dirty version is already present",
+			input: mxInput{
+				dialect: migrationx.DialectPostgres,
+				files:   map[string]string{"100_nx.up.sql": mxUpNoTx},
+				seed: func(s *fakeState) {
+					s.setDirty(100)
+				},
+			},
+			expected: mxExpected{
+				err:   "migrationx: dirty migration from a previous no-transaction run: 100 (resolve manually before rerunning)",
+				dirty: []int64{100},
+				counts: map[string]int{
+					"SELECT version FROM migration_histories WHERE dirty = 1": 1,
 					"CREATE INDEX nx1": 0,
 				},
 			},
@@ -850,6 +1043,20 @@ func TestDown(t *testing.T) {
 			},
 		},
 		{
+			name:  "postgres rolls back with a numbered placeholder and releases the lock",
+			input: mxInput{dialect: migrationx.DialectPostgres, files: files, seed: seedBoth},
+			expected: mxExpected{
+				applied: []int64{100},
+				counts: map[string]int{
+					"pg_try_advisory_lock": 1,
+					"pg_advisory_unlock":   1,
+					"DROP TABLE b1":        1,
+					"WHERE version = $1":   2,
+				},
+				order: []string{"DROP TABLE b1", "DELETE FROM migration_histories WHERE version = $1"},
+			},
+		},
+		{
 			name:  "mysql rolls back and releases the lock",
 			input: mxInput{dialect: migrationx.DialectMySQL, files: files, seed: seedBoth},
 			expected: mxExpected{
@@ -889,6 +1096,24 @@ func TestDown(t *testing.T) {
 					"SET dirty = ?":                   1,
 					"DROP INDEX nx1":                  1,
 					"DELETE FROM migration_histories": 1,
+				},
+				order: []string{"UPDATE migration_histories", "DROP INDEX nx1", "DELETE FROM migration_histories"},
+			},
+		},
+		{
+			name: "postgres no-transaction down marks dirty before running, delete clears it",
+			input: mxInput{
+				dialect: migrationx.DialectPostgres,
+				files:   map[string]string{"100_nx.up.sql": mxUpNoTx, "100_nx.down.sql": mxDownNoTx},
+				seed: func(s *fakeState) {
+					s.setApplied(100, "nx", mxChecksum(mxUpNoTx), mxSeededAt)
+				},
+			},
+			expected: mxExpected{
+				counts: map[string]int{
+					"SET dirty = $1 WHERE version = $2":                  1,
+					"DROP INDEX nx1":                                     1,
+					"DELETE FROM migration_histories WHERE version = $1": 1,
 				},
 				order: []string{"UPDATE migration_histories", "DROP INDEX nx1", "DELETE FROM migration_histories"},
 			},
@@ -1498,6 +1723,18 @@ func TestFaultPaths(t *testing.T) {
 		}
 	})
 
+	t.Run("postgres BeginTx failure surfaces from apply", func(t *testing.T) {
+		db, state := fakeDB(t)
+		m := mxNewMigrator(t, db, migrationx.DialectPostgres, map[string]string{"100_a.up.sql": mxUpA})
+		state.mu.Lock()
+		state.beginErr = errMxBoom
+		state.mu.Unlock()
+		err := m.Up(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "applying 100_a: boom") {
+			t.Fatalf("err = %v, want BeginTx failure naming the migration", err)
+		}
+	})
+
 	t.Run("mistyped history row fails the read", func(t *testing.T) {
 		db, state := fakeDB(t)
 		m := mxNewMigrator(t, db, migrationx.DialectSQLite, map[string]string{"100_a.up.sql": mxUpA})
@@ -1559,7 +1796,7 @@ func TestFaultPaths(t *testing.T) {
 // TestConcurrentRunners proves the design criterion: two racing Up
 // runners, exactly one applies each migration — per dialect lock path.
 func TestConcurrentRunners(t *testing.T) {
-	for _, dialect := range []migrationx.Dialect{migrationx.DialectSQLite, migrationx.DialectMySQL} {
+	for _, dialect := range []migrationx.Dialect{migrationx.DialectSQLite, migrationx.DialectMySQL, migrationx.DialectPostgres} {
 		t.Run(fmt.Sprintf("dialect %d", dialect), func(t *testing.T) {
 			db, state := fakeDB(t)
 			files := map[string]string{
@@ -1672,8 +1909,9 @@ func TestNoTxConcurrency(t *testing.T) {
 
 // TestDriverFaults drives the remaining failure branches: rollback
 // delivery failure with connection poisoning, unlock failure logging,
-// a dead pool at New, record-write failures in both execution modes,
-// and the cancelled-context begin.
+// the postgres lock connection discards, a dead pool at New,
+// record-write failures in both execution modes, and the
+// cancelled-context begin.
 func TestDriverFaults(t *testing.T) {
 	files := map[string]string{"100_a.up.sql": mxUpA}
 
@@ -1709,6 +1947,80 @@ func TestDriverFaults(t *testing.T) {
 		}
 		if !strings.Contains(buf.String(), "migration lock release failed") {
 			t.Errorf("log = %q, want unlock warning", buf.String())
+		}
+	})
+
+	t.Run("postgres unlock failure discards the connection", func(t *testing.T) {
+		db, state := fakeDB(t)
+		var buf bytes.Buffer
+		m, err := migrationx.New(db, mxFS(files), migrationx.Config{
+			Dialect: migrationx.DialectPostgres,
+			Log:     slog.New(slog.NewTextHandler(&buf, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		state.mu.Lock()
+		state.failOn["pg_advisory_unlock"] = errMxBoom
+		state.closes = 0
+		state.mu.Unlock()
+		if err := m.Up(context.Background()); err != nil {
+			t.Fatalf("Up: %v", err)
+		}
+		if !strings.Contains(buf.String(), "migration lock release failed") {
+			t.Errorf("log = %q, want unlock warning", buf.String())
+		}
+		state.mu.Lock()
+		closes := state.closes
+		state.mu.Unlock()
+		if closes != 1 {
+			t.Errorf("connections closed = %d, want 1 discarded", closes)
+		}
+	})
+
+	t.Run("postgres unlock of a lock not held is logged, connection kept", func(t *testing.T) {
+		db, state := fakeDB(t)
+		var buf bytes.Buffer
+		m, err := migrationx.New(db, mxFS(files), migrationx.Config{
+			Dialect: migrationx.DialectPostgres,
+			Log:     slog.New(slog.NewTextHandler(&buf, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		state.mu.Lock()
+		state.notHeld = true
+		state.closes = 0
+		state.mu.Unlock()
+		if err := m.Up(context.Background()); err != nil {
+			t.Fatalf("Up: %v", err)
+		}
+		if !strings.Contains(buf.String(), "the migration lock was not held at release") {
+			t.Errorf("log = %q, want the not-held warning", buf.String())
+		}
+		state.mu.Lock()
+		closes := state.closes
+		state.mu.Unlock()
+		if closes != 0 {
+			t.Errorf("connections closed = %d, want 0", closes)
+		}
+	})
+
+	t.Run("postgres lock query failure discards the connection", func(t *testing.T) {
+		db, state := fakeDB(t)
+		m := mxNewMigrator(t, db, migrationx.DialectPostgres, files)
+		state.mu.Lock()
+		state.failOn["pg_try_advisory_lock"] = errMxBoom
+		state.closes = 0
+		state.mu.Unlock()
+		if err := m.Up(context.Background()); err == nil || err.Error() != "migrationx: acquiring lock: boom" {
+			t.Fatalf("err = %v, want the lock query failure", err)
+		}
+		state.mu.Lock()
+		closes := state.closes
+		state.mu.Unlock()
+		if closes != 1 {
+			t.Errorf("connections closed = %d, want 1 discarded", closes)
 		}
 	})
 
@@ -1864,5 +2176,40 @@ func TestNewLockTimeoutValidation(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "LockTimeout must be at least one second") {
 		t.Fatalf("err = %v, want validation error", err)
+	}
+}
+
+// TestLockKey pins the postgres advisory-lock key: a fixed value per
+// history table, so runners of different releases agree, and distinct
+// between tables.
+func TestLockKey(t *testing.T) {
+	if got, want := migrationx.LockKey("migration_histories"), int64(-5047941021241682004); got != want {
+		t.Errorf("LockKey(migration_histories) = %d, want %d", got, want)
+	}
+	if migrationx.LockKey("migration_histories") == migrationx.LockKey("schema_history") {
+		t.Error("two tables share a key")
+	}
+	if migrationx.LockKey("migration_histories") == migrationx.LockKey("migration_histories create") {
+		t.Error("the run lock and the history table's creation lock share a key")
+	}
+}
+
+// TestPostgresLockWaitCancelled pins that a cancelled context ends the
+// advisory-lock wait with its own error.
+func TestPostgresLockWaitCancelled(t *testing.T) {
+	db, state := fakeDB(t)
+	m := mxNewMigrator(t, db, migrationx.DialectPostgres, map[string]string{"100_a.up.sql": mxUpA})
+	state.mu.Lock()
+	state.lockBusy = true
+	state.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer cancel()
+	err := m.Up(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Up() error = %v, want the context deadline", err)
+	}
+	if n := state.executedContaining("pg_try_advisory_lock"); n < 2 {
+		t.Errorf("pg_try_advisory_lock executed %d times, want at least 2 before the deadline", n)
 	}
 }

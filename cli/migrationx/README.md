@@ -2,7 +2,7 @@
 
 > Your schema's history as ordered SQL files — applied in transactions, verified by checksum, locked against concurrent deploys.
 
-**Status: v0, released** — ships inside the `cli` module (tagged `cli/vX.Y.Z`). Database drivers never appear here — the engine runs on your `*sql.DB` (sqlite and mysql dialects).
+**Status: v0, released** — ships inside the `cli` module (tagged `cli/vX.Y.Z`). Database drivers never appear here — the engine runs on your `*sql.DB` (sqlite, mysql and postgres dialects).
 
 ## TL;DR
 
@@ -13,8 +13,9 @@ go get github.com/Wigata-Intech/w-tools/cli
 - Migrations are `<unix-timestamp>_<name>.up.sql` / `.down.sql` pairs, minted by `Create` (timestamps, not sequence numbers — two engineers can't collide on merge), shipped via `embed.FS` or a directory
 - Fail-closed on every run: checksum tampering, orphaned history, and late-merged out-of-order migrations all abort; out-of-order applies only with explicit permission
 - Concurrent deploys are serialized by a database-side lock, and an already-applied migration is skipped, never re-executed (`-- migrationx:no-transaction` migrations excepted — deploy those serially)
-- On mysql, a no-transaction migration that fails partway leaves its history row `dirty`; `Up`/`Down` refuse to run again until an operator resolves it by hand, `Status` reports it inline via `Migration.Dirty` instead of failing
+- On mysql and postgres, a no-transaction migration that fails partway leaves its history row `dirty`; `Up`/`Down` refuse to run again until an operator resolves it by hand, `Status` reports it inline via `Migration.Dirty` instead of failing
 - Rollbacks are audited: warn-level log lines with version, host, and operator — the database keeps no trace of a down by design
+- On postgres, DDL is transactional (a failed migration rolls back whole) and the lock is a session-level advisory lock keyed from the history table's name; `$$ ... $$` and `$tag$ ... $tag$` bodies keep their semicolons without an annotation
 - Trigger/procedure bodies keep their semicolons inside `-- migrationx:statement begin` / `end`
 - Zero third-party dependencies
 
@@ -61,9 +62,11 @@ if err := m.Up(ctx); err != nil {
 }
 ```
 
-`Up`, `UpByOne`, `UpTo`, `Down`, `DownTo`, `Status`, `Version` — every mutating call verifies first (checksums, orphans, ordering) and each migration runs in its own transaction with the history write, commit or rollback as one unit. On mysql, DDL auto-commits mid-migration — single-DDL-statement migrations are the recommended practice there.
+`Up`, `UpByOne`, `UpTo`, `Down`, `DownTo`, `Status`, `Version` — every mutating call verifies first (checksums, orphans, ordering) and each migration runs in its own transaction with the history write, commit or rollback as one unit. On mysql, DDL auto-commits mid-migration — single-DDL-statement migrations are the recommended practice there. On postgres, DDL is transactional, so a failing statement rolls the whole migration back.
 
-A `-- migrationx:no-transaction` migration carries that same exposure by design: its statements run outside any transaction, so a failure partway through can leave the schema changed with no history row to show it. The history table's `dirty` column tracks that case — `Up`/`Down` refuse to run again while any version is dirty, and `Status` surfaces it via `Migration.Dirty` instead of failing. Resolving it is a manual operator step: verify or repair the schema by hand, then either `UPDATE <table> SET dirty = 0 WHERE version = ...` or delete the row if the migration never really landed, before rerunning. `New` heals a history table created before this column existed, adding it automatically.
+A `-- migrationx:no-transaction` migration carries that same exposure by design: its statements run outside any transaction, so a failure partway through can leave the schema changed with no history row to show it. On mysql and postgres (where `CREATE INDEX CONCURRENTLY` runs this way) the history table's `dirty` column tracks that case — `Up`/`Down` refuse to run again while any version is dirty, and `Status` surfaces it via `Migration.Dirty` instead of failing. Resolving it is a manual operator step: verify or repair the schema by hand, then either `UPDATE <table> SET dirty = 0 WHERE version = ...` or delete the row if the migration never really landed, before rerunning. On mysql, `New` heals a history table created before this column existed, adding it automatically.
+
+On postgres the history table's `applied_at` is a `TIMESTAMPTZ`, the lock is `pg_try_advisory_lock` retried every 100 ms until `LockTimeout`, and the key is derived from the table name (advisory locks are per database, so two databases never collide). `New` creates the history table under a transaction-level advisory lock on a key of its own, so runners starting at once on an empty database create it once. The lock is held by the database session, so it does not work behind PgBouncer in transaction-pooling mode: run migrations on a direct or session-pooled connection. The scanner reads backslashes literally, as Postgres does with `standard_conforming_strings` on (its default). It does not recognize `E'...'` strings, so a backslash-escaped quote inside one mis-scans: double the quote or use a dollar-quoted string instead. Postgres nests block comments and the scanner does not, so `/* /* */ */` closes at the first `*/`: avoid nested comments.
 
 ## Library-owned migrations
 
