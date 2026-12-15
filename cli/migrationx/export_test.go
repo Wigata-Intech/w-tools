@@ -16,10 +16,13 @@ func SetTimeNow(now func() time.Time) func() {
 
 // ParseScript exposes parseScript to the blackbox tests, flattened into
 // the split statements, the no-transaction flag, and any parse error.
-func ParseScript(src string, backslashEscapes bool) ([]string, bool, error) {
-	s, err := parseScript(src, backslashEscapes)
+func ParseScript(src string, backslashEscapes, dollarQuotes bool) ([]string, bool, error) {
+	s, err := parseScript(src, backslashEscapes, dollarQuotes)
 	return s.statements, s.noTx, err
 }
+
+// LockKey exposes the postgres advisory-lock key for a history table.
+func LockKey(table string) int64 { return lockKey(table) }
 
 // ParseFilename exposes parseFilename to the blackbox tests, flattened
 // into the version, the migration name, and the up/down direction.

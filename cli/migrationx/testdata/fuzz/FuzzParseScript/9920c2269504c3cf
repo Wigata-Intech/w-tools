@@ -1,3 +1,4 @@
 go test fuzz v1
 string("\u2000\xa0")
 bool(true)
+bool(false)

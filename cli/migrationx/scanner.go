@@ -31,6 +31,7 @@ const (
 	scanDoubleQuote
 	scanBacktick
 	scanBlockComment
+	scanDollarQuote
 )
 
 // parseScript splits a migration file into statements on top-level
@@ -43,13 +44,15 @@ const (
 // Between begin and end nothing splits — trigger and procedure bodies
 // keep their semicolons. backslashEscapes matches the dialect: mysql
 // escapes quotes with backslash, sqlite treats backslash literally.
-// Unknown migrationx: annotations, unterminated quotes, and unclosed
-// regions are errors: this parser feeds Exec, so ambiguity aborts.
-func parseScript(src string, backslashEscapes bool) (script, error) {
+// dollarQuotes matches the dialect too: postgres keeps $tag$ ... $tag$
+// bodies unsplit. Unknown migrationx: annotations, unterminated quotes,
+// and unclosed regions are errors: this parser feeds Exec, so ambiguity aborts.
+func parseScript(src string, backslashEscapes, dollarQuotes bool) (script, error) {
 	var s script
 	var buf strings.Builder
 	state := scanNormal
 	inRegion := false
+	dollarTag := ""
 
 	flush := func() {
 		if stmt := strings.TrimSpace(buf.String()); isExecutable(stmt, backslashEscapes) {
@@ -87,7 +90,7 @@ func parseScript(src string, backslashEscapes bool) (script, error) {
 			continue
 		}
 
-		state = scanLine(&buf, line, state, inRegion, backslashEscapes, flush)
+		state = scanLine(&buf, line, state, inRegion, backslashEscapes, dollarQuotes, &dollarTag, flush)
 	}
 
 	if inRegion {
@@ -102,7 +105,8 @@ func parseScript(src string, backslashEscapes bool) (script, error) {
 
 // scanLine feeds one line through the lexical state machine, splitting
 // on top-level semicolons unless the scanner is inside a region.
-func scanLine(buf *strings.Builder, line string, state scanState, inRegion, backslashEscapes bool, flush func()) scanState {
+// dollarTag holds the delimiter of the open dollar-quoted string.
+func scanLine(buf *strings.Builder, line string, state scanState, inRegion, backslashEscapes, dollarQuotes bool, dollarTag *string, flush func()) scanState {
 	i := 0
 	for i < len(line) {
 		c := line[i]
@@ -118,6 +122,15 @@ func scanLine(buf *strings.Builder, line string, state scanState, inRegion, back
 				state = scanNormal
 			}
 			i++
+		case scanDollarQuote:
+			if c == '$' && strings.HasPrefix(line[i:], *dollarTag) {
+				buf.WriteString(*dollarTag)
+				i += len(*dollarTag)
+				state = scanNormal
+				continue
+			}
+			buf.WriteByte(c)
+			i++
 		case scanBlockComment:
 			buf.WriteByte(c)
 			if c == '*' && i+1 < len(line) && line[i+1] == '/' {
@@ -127,6 +140,10 @@ func scanLine(buf *strings.Builder, line string, state scanState, inRegion, back
 			}
 			i++
 		default:
+			tag := ""
+			if c == '$' && dollarQuotes {
+				tag = dollarDelimiter(line, i)
+			}
 			switch {
 			case c == '-' && i+1 < len(line) && line[i+1] == '-',
 				c == '#' && backslashEscapes:
@@ -148,6 +165,11 @@ func scanLine(buf *strings.Builder, line string, state scanState, inRegion, back
 				buf.WriteByte(c)
 				state = scanBacktick
 				i++
+			case tag != "":
+				*dollarTag = tag
+				buf.WriteString(tag)
+				i += len(tag)
+				state = scanDollarQuote
 			case c == ';' && !inRegion:
 				flush()
 				i++
@@ -159,6 +181,31 @@ func scanLine(buf *strings.Builder, line string, state scanState, inRegion, back
 	}
 	buf.WriteByte('\n')
 	return state
+}
+
+// dollarDelimiter returns the $tag$ opening at line[i], or "" when none
+// opens there: a tag is empty or an identifier without $, and a $ inside
+// an identifier or a positional parameter such as $1 opens nothing.
+func dollarDelimiter(line string, i int) string {
+	if i > 0 && isTagByte(line[i-1], true) {
+		return ""
+	}
+	for j := i + 1; j < len(line); j++ {
+		if line[j] == '$' {
+			return line[i : j+1]
+		}
+		if !isTagByte(line[j], j > i+1) {
+			return ""
+		}
+	}
+	return ""
+}
+
+// isTagByte reports whether c can appear in an identifier; a digit only
+// when digitOK.
+func isTagByte(c byte, digitOK bool) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80 ||
+		digitOK && c >= '0' && c <= '9'
 }
 
 // quoteChar returns the closing byte for a quote state.

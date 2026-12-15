@@ -4,6 +4,10 @@ All notable changes to `cli`. Format follows [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+### Added
+
+- `migrationx`: `DialectPostgres` — transactional DDL, a session-level advisory lock keyed from the history table's name and retried until `LockTimeout`, `$1, $2` placeholders for the engine's own statements, a history table with a `TIMESTAMPTZ` `applied_at`, created under a transaction-level advisory lock on a key of its own, dirty tracking for no-transaction migrations as on mysql, and a scanner that keeps `$$ ... $$` and `$tag$ ... $tag$` bodies unsplit; a failed lock release discards the connection so the session ends; sqlite and mysql behave as before
+
 ### Changed
 
 - Go floor raised from 1.26.8 to 1.27.4: govulncheck finds GO-2026-6859 (an HTTP/1 server crash from a `MaxBytesReader` header race in `net/http`) in every Go 1.27 release before 1.27.4

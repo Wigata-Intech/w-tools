@@ -8,10 +8,11 @@ import (
 )
 
 // scanInput is one ParseScript invocation: the file source and the
-// dialect's backslash-escape flag.
+// dialect's backslash-escape and dollar-quote flags.
 type scanInput struct {
 	src       string
 	backslash bool
+	dollar    bool
 }
 
 // scanExpected is the parse outcome: the split statements, the
@@ -60,6 +61,64 @@ func TestParseScript(t *testing.T) {
 			name:     "semicolon inside backticks not split",
 			input:    scanInput{src: "SELECT `a; b`;"},
 			expected: scanExpected{statements: []string{"SELECT `a; b`"}},
+		},
+		{
+			name:  "postgres anonymous dollar body keeps its semicolons",
+			input: scanInput{src: "CREATE FUNCTION f() RETURNS int AS $$\nBEGIN\n\tRETURN 1;\nEND;\n$$ LANGUAGE plpgsql;\nSELECT 2;\n", dollar: true},
+			expected: scanExpected{statements: []string{
+				"CREATE FUNCTION f() RETURNS int AS $$\nBEGIN\n\tRETURN 1;\nEND;\n$$ LANGUAGE plpgsql",
+				"SELECT 2",
+			}},
+		},
+		{
+			name:     "postgres tagged dollar body ignores an inner anonymous delimiter",
+			input:    scanInput{src: "DO $body$ BEGIN PERFORM $$x;$$; END $body$;\n", dollar: true},
+			expected: scanExpected{statements: []string{"DO $body$ BEGIN PERFORM $$x;$$; END $body$"}},
+		},
+		{
+			name:     "postgres a different tag does not close the dollar body",
+			input:    scanInput{src: "DO $a$ x; $b$ y; $a$;\n", dollar: true},
+			expected: scanExpected{statements: []string{"DO $a$ x; $b$ y; $a$"}},
+		},
+		{
+			name:     "postgres an apostrophe inside a dollar body opens no quote",
+			input:    scanInput{src: "DO $$ BEGIN -- don't; stop\nEND $$;\nSELECT 1;\n", dollar: true},
+			expected: scanExpected{statements: []string{"DO $$ BEGIN -- don't; stop\nEND $$", "SELECT 1"}},
+		},
+		{
+			name:     "postgres annotation text inside a dollar body stays literal",
+			input:    scanInput{src: "DO $$\n-- migrationx:bogus\n$$;\n", dollar: true},
+			expected: scanExpected{statements: []string{"DO $$\n-- migrationx:bogus\n$$"}},
+		},
+		{
+			name:     "postgres a dollar inside an identifier opens nothing",
+			input:    scanInput{src: "SELECT a$b$c;\nSELECT 2;\n", dollar: true},
+			expected: scanExpected{statements: []string{"SELECT a$b$c", "SELECT 2"}},
+		},
+		{
+			name:     "postgres a positional parameter opens nothing",
+			input:    scanInput{src: "PREPARE p AS SELECT $1;\nSELECT 2;\n", dollar: true},
+			expected: scanExpected{statements: []string{"PREPARE p AS SELECT $1", "SELECT 2"}},
+		},
+		{
+			name:     "postgres a tag broken by a semicolon opens nothing",
+			input:    scanInput{src: "SELECT $abc;\nSELECT 2;", dollar: true},
+			expected: scanExpected{statements: []string{"SELECT $abc", "SELECT 2"}},
+		},
+		{
+			name:     "postgres a tag running to the end of the line opens nothing",
+			input:    scanInput{src: "SELECT $abc\nFROM t;\nSELECT 2;", dollar: true},
+			expected: scanExpected{statements: []string{"SELECT $abc\nFROM t", "SELECT 2"}},
+		},
+		{
+			name:     "postgres a dollar inside a single-quoted string opens nothing",
+			input:    scanInput{src: "SELECT '$$';\nSELECT 2;\n", dollar: true},
+			expected: scanExpected{statements: []string{"SELECT '$$'", "SELECT 2"}},
+		},
+		{
+			name:     "dollar quotes off for sqlite and mysql still split after $$",
+			input:    scanInput{src: "SELECT $$; SELECT 2"},
+			expected: scanExpected{statements: []string{"SELECT $$", "SELECT 2"}},
 		},
 		{
 			name:     "doubled quote escapes inside a string",
@@ -182,10 +241,15 @@ func TestParseScript(t *testing.T) {
 			input:    scanInput{src: "/* oops\n"},
 			expected: scanExpected{errMsg: "unterminated quote or comment at end of file"},
 		},
+		{
+			name:     "postgres unterminated dollar body",
+			input:    scanInput{src: "DO $$ BEGIN\n", dollar: true},
+			expected: scanExpected{errMsg: "unterminated quote or comment at end of file"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			statements, noTx, err := migrationx.ParseScript(tt.input.src, tt.input.backslash)
+			statements, noTx, err := migrationx.ParseScript(tt.input.src, tt.input.backslash, tt.input.dollar)
 			if tt.expected.errMsg != "" {
 				if err == nil {
 					t.Fatalf("ParseScript succeeded, want error %q", tt.expected.errMsg)

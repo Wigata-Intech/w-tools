@@ -7,7 +7,7 @@
 // .down.sql, minted by Create and shipped via embed.FS or a directory.
 // Merge combines several sources — a service's own migrations and those
 // its libraries embed — into one timeline for New.
-// The engine runs on the consumer's *sql.DB against sqlite or mysql.
+// The engine runs on the consumer's *sql.DB against sqlite, mysql or postgres.
 //
 // Every mutating run verifies before it acts, and ambiguity aborts:
 // an applied migration whose file changed (checksum mismatch) or
@@ -15,13 +15,19 @@
 // newest applied one — the late-merged branch — are refused unless
 // Config.AllowOutOfOrder acknowledges them.
 //
+// On postgres, DDL is transactional, so a migration and its history row
+// commit as one unit, and the lock is a session-level advisory lock keyed
+// from the history table's name. $$ and $tag$ quoted bodies are never
+// split on their inner semicolons; a backslash-escaped quote in an E'...'
+// string is not recognized, so double the quote or dollar-quote instead.
+//
 // Concurrent runners are serialized by a database-side lock, and a
 // migration another runner already applied is skipped, never
 // re-executed. The one exception is a no-transaction migration: its
 // statements run outside any transaction, so the concurrent-runner
 // guarantee does not cover it — deploy those serially.
 //
-// On mysql, a no-transaction migration's statements can fail partway
+// On mysql and postgres, a no-transaction migration's statements can fail partway
 // through with no transaction to roll back, leaving the schema changed
 // but the history row absent or stale. The history table's dirty column
 // tracks this: the row is marked dirty before the statements run and

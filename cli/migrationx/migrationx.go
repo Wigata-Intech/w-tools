@@ -34,7 +34,8 @@ var tablePattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 // Config configures New. Dialect is required; every other field has a
 // safe default.
 type Config struct {
-	// Dialect selects the database: DialectSQLite or DialectMySQL.
+	// Dialect selects the database: DialectSQLite, DialectMySQL or
+	// DialectPostgres.
 	Dialect Dialect
 
 	// Table is the history table name. Default DefaultTable.
@@ -109,7 +110,7 @@ func New(db *sql.DB, fsys fs.FS, cfg Config) (*Migrator, error) {
 		return nil, fmt.Errorf("%w: %s", errBadLockTimeout, lockWait)
 	}
 
-	migrations, err := loadMigrations(fsys, d.backslashEscapes())
+	migrations, err := loadMigrations(fsys, d.backslashEscapes(), d.dollarQuotes())
 	if err != nil {
 		return nil, err
 	}
@@ -514,7 +515,7 @@ func dirtyVersionList(versions []int64) string {
 // file allows.
 func (m *Migrator) apply(ctx context.Context, conn *sql.Conn, mig migration) error {
 	start := timeNow()
-	insert := "INSERT INTO " + m.table + " (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)" // #nosec G202 -- table is validated [A-Za-z0-9_]+ at New
+	insert := m.dialect.rebind("INSERT INTO " + m.table + " (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)") // #nosec G202 -- table is validated [A-Za-z0-9_]+ at New
 	appliedAt := m.dialect.formatTime(start)
 
 	var err error
@@ -567,7 +568,7 @@ func (m *Migrator) rollback(ctx context.Context, conn *sql.Conn, mig migration) 
 	m.log.WarnContext(ctx, "migration rollback starting", audit...)
 
 	start := timeNow()
-	remove := "DELETE FROM " + m.table + " WHERE version = ?" // #nosec G202 -- table is validated [A-Za-z0-9_]+ at New
+	remove := m.dialect.rebind("DELETE FROM " + m.table + " WHERE version = ?") // #nosec G202 -- table is validated [A-Za-z0-9_]+ at New
 
 	var err error
 	if mig.down.noTx {
@@ -608,7 +609,7 @@ func (m *Migrator) execTx(ctx context.Context, conn *sql.Conn, version int64, do
 	if err != nil {
 		return false, err
 	}
-	exists, err := tx.has(cleanupCtx, m.table, version)
+	exists, err := tx.has(cleanupCtx, m.dialect.rebind(probeQuery(m.table)), version)
 	if err != nil {
 		_ = tx.rollback(cleanupCtx)
 		return false, err
@@ -639,7 +640,7 @@ func (m *Migrator) execTx(ctx context.Context, conn *sql.Conn, version int64, do
 // statement can leave the database changed with nothing to show it.
 func (m *Migrator) execRaw(ctx context.Context, conn *sql.Conn, version int64, statements []string, premark, record func() error) (bool, error) {
 	if version >= 0 {
-		exists, err := versionExists(ctx, conn, m.table, version)
+		exists, err := versionExists(ctx, conn, m.dialect.rebind(probeQuery(m.table)), version)
 		if err != nil {
 			return false, err
 		}
@@ -685,11 +686,11 @@ func firstLine(stmt string) string {
 	return line
 }
 
-// parseTime reads either dialect's stored format — RFC3339 from sqlite's
-// TEXT column, time.DateTime from mysql's DATETIME column, matching each
-// dialect's formatTime — and a zero time means the stored value was
-// unreadable, which Status surfaces as-is rather than failing a
-// read-only report.
+// parseTime reads each dialect's stored format — RFC3339 from sqlite's
+// TEXT column and postgres's TIMESTAMPTZ column, time.DateTime from
+// mysql's DATETIME column, matching each dialect's formatTime — and a
+// zero time means the stored value was unreadable, which Status surfaces
+// as-is rather than failing a read-only report.
 func parseTime(s string) time.Time {
 	for _, layout := range []string{time.RFC3339, time.DateTime} {
 		if t, err := time.Parse(layout, s); err == nil {
