@@ -84,7 +84,7 @@ From each source's root, directories and dot-files (a `.gitkeep` keeping the `//
 
 ## What it costs
 
-Fake-driver numbers — the engine's own work with the database costing nothing. Measured on a MacBook Pro — Apple M2 Pro (10 cores), 16 GB RAM, macOS 27.0, go1.26.8.
+Fake-driver numbers — the engine's own work with the database costing nothing. Measured on a MacBook Pro — Apple M2 Pro (10 cores), 16 GB RAM, macOS 27.2, go1.27.5.
 
 ```bash
 cd cli/migrationx && go test -run='^$' -bench=. -benchmem .
@@ -98,20 +98,20 @@ goos: darwin
 goarch: arm64
 pkg: github.com/Wigata-Intech/w-tools/cli/migrationx
 cpu: Apple M2 Pro
-BenchmarkParseScript-10    	   31846	     36977 ns/op	   42320 B/op	     509 allocs/op
-BenchmarkLoad-10           	    7239	    175905 ns/op	  130221 B/op	    3443 allocs/op
-BenchmarkUpTen-10          	   25144	     46353 ns/op	   40046 B/op	     562 allocs/op
+BenchmarkParseScript-10    	   30914	     38500 ns/op	   42320 B/op	     509 allocs/op
+BenchmarkLoad-10           	    6985	    172512 ns/op	  130237 B/op	    3443 allocs/op
+BenchmarkUpTen-10          	   26035	     45352 ns/op	   40285 B/op	     562 allocs/op
 PASS
-ok  	github.com/Wigata-Intech/w-tools/cli/migrationx	4.637s
+ok  	github.com/Wigata-Intech/w-tools/cli/migrationx	4.595s
 ```
 
 </details>
 
 | Measure | Result |
 | ------- | ------ |
-| Scanning a 100-statement file (`BenchmarkParseScript`) | ~36 µs |
-| Loading + checksumming 100 migration pairs (`BenchmarkLoad`) | ~176 µs |
-| Applying ten migrations — transactions, probes, history (`BenchmarkUpTen`) | ~47 µs of engine overhead |
+| Scanning a 100-statement file (`BenchmarkParseScript`) | ~39 µs |
+| Loading + checksumming 100 migration pairs (`BenchmarkLoad`) | ~173 µs |
+| Applying ten migrations — transactions, probes, history (`BenchmarkUpTen`) | ~45 µs of engine overhead |
 
 Migrations run once per deploy; real cost is your SQL, not the engine. Fuzzing covers the two own-parsers — the statement scanner (mirror-oracle invariants) and the filename parser (round-trip invariants):
 

@@ -4,7 +4,7 @@ Where each package is and where it's going. ✅ delivered · 🚧 agreed and in 
 
 ## cli
 
-Shipped as `cli/v0.1.0`, 2026-08-14, `migrationx` included; `cli/v0.2.0` and `cli/v0.2.1` 2026-09-28.
+Shipped as `cli/v0.1.0`, 2026-08-14, `migrationx` included; `cli/v0.2.0` and `cli/v0.2.1` 2026-09-28; `cli/v0.2.2` 2026-12-15.
 
 | Status | Item |
 | ------ | ---- |
@@ -12,6 +12,7 @@ Shipped as `cli/v0.1.0`, 2026-08-14, `migrationx` included; `cli/v0.2.0` and `cl
 | ✅ | `cli/migrationx` — SQL migrations on `database/sql` + `embed`: timestamp-versioned files with checksums and a migration lock; drivers stay consumer-side; shipped in `cli/v0.1.0` — engine, scanner, locks, migrate command |
 | ✅ | `migrationx` hardening from the v0.1.0 review: orphaned migrations reported inline by `Status` (`Migration.Orphaned`), `UpTo`/`DownTo` warn on unknown targets, mysql lock scoped to `DATABASE()`, dirty-state tracking for no-transaction mysql migrations (`Migration.Dirty`, auto-healed history column) — shipped in `cli/v0.2.0` |
 | ✅ | Sectioned configs and list flags: `Bind` recurses into untagged struct sections (leaf-named flags, flat config keys), `StringList`/`PrefixList` (`[]string`, `[]netip.Prefix`) as flags and bindable fields; `migrationx.Merge` joins library-owned embedded migrations into the service's timeline — requested by the first production consumer, shipped in `cli/v0.2.1` |
+| ✅ | `migrationx` on Postgres: `DialectPostgres` with transactional DDL, a session advisory migration lock (a failed release discards the connection), the history table created under its own lock, dirty-state tracking for no-transaction migrations, and dollar-quoted bodies kept whole by the scanner — requested by the first production consumer's move to Postgres, shipped in `cli/v0.2.2` |
 | 💡 | Live config reload — *proposed, not approved*: would supersede the design's deliberate omissions; shape if accepted is SIGHUP-triggered re-resolution with an `OnReload` callback, never file watching |
 
 ## httpx

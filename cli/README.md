@@ -108,7 +108,7 @@ The file format, annotations, standalone use, and operational rules: [migrationx
 
 ## What it costs
 
-Everything happens once at process start — there is no hot path. Measured on a MacBook Pro — Apple M2 Pro (10 cores), 16 GB RAM, macOS 27.0, go1.26.8.
+Everything happens once at process start — there is no hot path. Measured on a MacBook Pro — Apple M2 Pro (10 cores), 16 GB RAM, macOS 27.2, go1.27.5.
 
 ```bash
 cd cli && go test -run='^$' -bench=. -benchmem ./...
@@ -122,27 +122,27 @@ goos: darwin
 goarch: arm64
 pkg: github.com/Wigata-Intech/w-tools/cli
 cpu: Apple M2 Pro
-BenchmarkExecute-10                	  439896	      2627 ns/op	    4488 B/op	      69 allocs/op
-BenchmarkExecuteEnvAndConfig-10    	   66668	     18041 ns/op	    7320 B/op	      95 allocs/op
+BenchmarkExecute-10                	  485238	      2406 ns/op	    4488 B/op	      69 allocs/op
+BenchmarkExecuteEnvAndConfig-10    	   63675	     19566 ns/op	    7033 B/op	      95 allocs/op
 PASS
-ok  	github.com/Wigata-Intech/w-tools/cli	3.473s
+ok  	github.com/Wigata-Intech/w-tools/cli	2.700s
 goos: darwin
 goarch: arm64
 pkg: github.com/Wigata-Intech/w-tools/cli/migrationx
 cpu: Apple M2 Pro
-BenchmarkParseScript-10    	   31178	     36113 ns/op	   42320 B/op	     509 allocs/op
-BenchmarkLoad-10           	    7195	    176184 ns/op	  130221 B/op	    3443 allocs/op
-BenchmarkUpTen-10          	   24756	     47426 ns/op	   40047 B/op	     562 allocs/op
+BenchmarkParseScript-10    	   29990	     39296 ns/op	   42320 B/op	     509 allocs/op
+BenchmarkLoad-10           	    7096	    171034 ns/op	  130235 B/op	    3443 allocs/op
+BenchmarkUpTen-10          	   25873	     47925 ns/op	   40286 B/op	     562 allocs/op
 PASS
-ok  	github.com/Wigata-Intech/w-tools/cli/migrationx	4.806s
+ok  	github.com/Wigata-Intech/w-tools/cli/migrationx	4.665s
 ```
 
 </details>
 
 | Measure | Result |
 | ------- | ------ |
-| Full dispatch (subcommand + flag), `BenchmarkExecute` | ~2.6 µs, 69 allocs — once per process |
-| Every layer active (env + config file read/decoded), `BenchmarkExecuteEnvAndConfig` | ~18 µs, 95 allocs — once per process |
+| Full dispatch (subcommand + flag), `BenchmarkExecute` | ~2.4 µs, 69 allocs — once per process |
+| Every layer active (env + config file read/decoded), `BenchmarkExecuteEnvAndConfig` | ~20 µs, 95 allocs — once per process |
 | Binary size: hello-world `main` | 1.6 MB (`-trimpath -ldflags "-s -w"`) |
 | the same `main` on **cli** | 2.1 MB — **+0.5 MB** |
 | the same `main` on cobra + viper | 4.7 MB — **+3.1 MB**, 6× the cli delta |
